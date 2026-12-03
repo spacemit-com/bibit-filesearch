@@ -35,6 +35,26 @@ ERR_PARAM = 1001
 ERR_FILTER = 1002
 ERR_INTERNAL = 1004
 
+# 无文本块文件的证据折扣。
+#
+# 适用对象：库里没有任何 chunk 的文件（图片 OCR 后无文字、扫描件没认出字、
+# 只含图的 docx）。这类文件的语义分与 BM25 分结构上恒为 0，只剩文件名一路能得分。
+#
+# 为什么不是 S_name 本身（=1.0）：S_name 是「查询词命中文件名的比例」，当查询
+# 只有一两个词时它退化成布尔判断——查单个常见词时文件名含该词即为 1.0，不携带
+# 「有多相关」的信息。把它当最终分，等于宣称「100% 相关」，而我们对文件内容一无所知
+# （没有 chunk，从未读过内容）。
+#
+# 为什么是 0.5：作为「只有文件名证据」的定价——证据强度大约是「文件名 + 内容都
+# 相关」的一半。这是个产品判断，不是标定值。实测代价（riscv64 真机）：
+#   查一个同时命中两张图片文件名的词 → 无文字的那张 0.50，
+#   另一张有文字但内容无关的图片 0.5095 → 无文字那张排第二
+#   两条都在前两位，差 0.0095，不影响可用性。
+#
+# 为什么不调更高（如 0.55）去让它排第一：那是为了让某条特定查询「看起来对」
+# 而凑出来的常数，没人能解释为什么是 0.55 而非 0.5。
+NO_TEXT_FILENAME_DISCOUNT = 0.5
+
 
 class Retriever:
     def __init__(self, db: Database, embed: EmbedClient, candidate_pool: int = 1000,
@@ -350,11 +370,24 @@ class Retriever:
         # 4. 余弦 topK 块 → 文件聚合（max 池化）
         file_scores = self._cosine_aggregate(candidates, q_vec)
 
-        # 5. 合并去重（多路召回）：embed 命中 ∪ BM25 命中
+        # 4.5 文件名路（词法）：与 chunk 无关，因此对「无文本文件」是唯一可能的分。
+        #
+        # 提前到合并之前算，并让它的命中进入 merged。此前这段在后面的融合步骤里算，
+        # 而 merged 只收 embed 与 BM25 两路的命中，于是「只有文件名命中、无块」的
+        # 文件（图片无文字）既不在 merged、也不会被遍历到——候选放行了也没用。
+        #
+        # 语义与后面的 step 6 一致：S_name 是 jieba 命中率（0~1 绝对分）。
+        kw_scores: dict[str, float] = {}
+        if self.filename_weight > 0:
+            kw_scores = self._filename_scores(query, candidates)
+
+        # 5. 合并去重（多路召回）：embed 命中 ∪ BM25 命中 ∪ 文件名命中
         merged = dict(file_scores)
         if bm25_scores:
             for fid in bm25_scores:
                 merged.setdefault(fid, 0.0)
+        for fid in kw_scores:
+            merged.setdefault(fid, 0.0)
 
         if not merged:
             return self._empty_response(page, page_size)
@@ -368,7 +401,8 @@ class Retriever:
         # 它们没有 embed 分；第 6.5 步的融合循环会遍历 merged 把它们补进 file_scores。
         if self.min_similarity > 0:
             for fid in list(merged):
-                if fid in file_scores and file_scores[fid] < self.min_similarity and fid not in bm25_scores:
+                if (fid in file_scores and file_scores[fid] < self.min_similarity
+                        and fid not in bm25_scores and fid not in kw_scores):
                     del merged[fid]
             if not merged:
                 return self._empty_response(page, page_size)
@@ -393,10 +427,7 @@ class Retriever:
         #   S_sem  = 块级余弦的文件级 max 池化（step 3 已算好，尺度即 cos）
         #   S_name = jieba 命中率（0~1，绝对）
         #   S_bm25 = raw/(raw+K)（绝对；无命中 = 0）
-        kw_scores: dict[str, float] = {}
-        if self.filename_weight > 0:
-            kw_scores = self._filename_scores(query, candidates)
-
+        # kw_scores 已在 step 4.5 算好并并进 merged，此处直接复用，不重复计算。
         S_sem = dict(file_scores)                                   # 复用 step 3 的池化结果
         S_name = dict(kw_scores)
         S_bm25: dict[str, float] = {}
@@ -407,16 +438,55 @@ class Retriever:
 
         # 逐文件加权平均。`merged` 是「语义命中 ∪ BM25 命中」的全集 —— 遍历它保证
         # 纯 BM25 命中（无向量分）的文件不会被漏掉，这是本函数原有的语义，保留。
+        # 逐文件加权平均。
+        # `merged` 是「语义命中 ∪ BM25 命中 ∪ 文件名命中」的全集 —— 遍历它保证
+        # 纯 BM25 命中（无向量分）、纯文件名命中的文件都不会被漏掉。
+        #
+        # 按「有没有文本块」重新归一化分母：
+        #
+        # 背景：三路里 S_sem 与 S_bm25 都需要 chunk 才能得分。没有 chunk 的文件
+        # （图片 OCR 后无文字、扫描件没认出字、只有图的 docx）这两路恒为 0，
+        # 若仍按权重总和平均，等于让它上场先失掉大部分权重空间——文件名满分
+        # 也只能拿到约 0.23，被正文里随便提一句的文本文件（0.26~0.30）压过。
+        # 实测：一张真照片（文件名精确匹配、无文字）搜它的名字时排在若干
+        # 无关文本文件之后并被 top_k 截断；而同名截图（OCR 出来的是界面文字，
+        # 与查询词无关）靠语义分排第一。
+        #
+        # 做法：无 chunk 的文件只在它可能得分的通道上取平均，即分母退化为
+        # filename_weight，再乘证据折扣 NO_TEXT_FILENAME_DISCOUNT（见模块级常量
+        # 处的完整理由）：分数 = 0.5 × S_name。
+        #
+        # 为什么还要打折：S_name 在短查询下会退化成布尔判断，直接当最终分等于
+        # 宣称「100% 相关」，而该文件从未被读过内容。0.5 比 1.0 更符合直觉。
+        #
+        # 已知代价：文件名匹配的无文本图片（0.5）与「内容相关」的文档
+        # （典型 0.5~0.6）会挤在同一档，排序不再区分证据类型。
+        # 该行为未经语料标定，与 docs/design.md「P1 去均值归一」同属
+        # 缺标注语料时不做结论的一类，故此处只按确定性规则实现、不调权重。
+        #
+        # 判据用「这个文件在库里有没有 chunk」——直接查 chunks 表，不能用
+        # self._fids：它只含 `vector IS NOT NULL` 的块（见 _ensure_loaded），
+        # 有文本但向量缺失的文件会被误判成「无块」而被绕过三路平均。
+        # 一次 GROUP BY 拿到全部有块文件（万级块约数 ms，且查询本身已扫过该表）。
+        with_chunks = {r[0] for r in self.db.conn.execute(
+            "SELECT DISTINCT file_id FROM chunks").fetchall()}
+
         total_w = self.embed_weight + self.filename_weight + self.bm25_weight
         if total_w <= 0:                     # 三个权重全 0：退化为纯语义
             total_w = 1.0
         file_scores = {}
         for fid in merged:
-            file_scores[fid] = (
-                self.embed_weight * S_sem.get(fid, 0.0)
-                + self.filename_weight * S_name.get(fid, 0.0)
-                + self.bm25_weight * S_bm25.get(fid, 0.0)
-            ) / total_w
+            if fid not in with_chunks and self.filename_weight > 0:
+                # 无块：语义/TF 两路结构上不可能命中，只在文件名路上取平均，
+                # 再乘 0.5 的证据折扣（见模块级常量的完整理由）。
+                # 无块且 filename_weight=0 时不落到这里（见下方 else 分支）。
+                file_scores[fid] = NO_TEXT_FILENAME_DISCOUNT * S_name.get(fid, 0.0)
+            else:
+                file_scores[fid] = (
+                    self.embed_weight * S_sem.get(fid, 0.0)
+                    + self.filename_weight * S_name.get(fid, 0.0)
+                    + self.bm25_weight * S_bm25.get(fid, 0.0)
+                ) / total_w
 
         # 4.5 可选 Rerank 增强（默认关闭，开启时 ≤3 候选精排）
 
@@ -495,8 +565,32 @@ class Retriever:
             where.append(f"({conds})")
 
         sql = "SELECT * FROM files WHERE " + " AND ".join(where) if where else "SELECT * FROM files"
-        # 仅候选已完成向量化的文件（vectorize_status='completed'）——未向量化文件无块可检索
-        sql += " AND vectorize_status='completed'" if where else " WHERE vectorize_status='completed'"
+        # 候选：已完成向量化的文件（有块可检索）+ 解析过但没有文本的文件（无块，
+        # 只能靠文件名命中）。
+        #
+        # 放行「无文本」这一类，因为文件名检索路（_filename_scores）本来就不需要
+        # chunk——它只比查询词与 name/path 的 token 集合。此前候选只取 completed，
+        # 于是「图片 OCR 后无文字」的文件虽然元数据在库里、文件名也对得上，
+        # 却连候选池都进不去：一张无文字的真照片搜它的名字不出现，而同名截图
+        # （OCR 出的是界面文字）反而出现。
+        #
+        # 判据用 content_hash 非空，与 scanner.progress() 区分 unsupported 两个
+        # 写入点的口径一致（那里按 file_type ∈ indexable_types 反推，检索侧拿不到
+        # 配置，换用「解析过就一定有 hash」这个等价事实）：
+        #   · 有 hash → 解析过（属于索引格式），只是没读出文本 → 放行，仅文件名可命中
+        #   · 无 hash → 类型不在索引格式内，从未解析 → 维持不候选
+        #
+        # 为什么不会造成语义误召回：这类文件没有 chunk，embed 与 BM25 两路对它们
+        # 贡献恒为 0，融合分只剩 filename_weight·S_name。文件名不含查询词时
+        # S_name=0 → score=0，落在 min_similarity 门槛之外，不会出现。
+        if where:
+            sql += (" AND (vectorize_status='completed'"
+                    " OR (vectorize_status='unsupported' AND content_hash IS NOT NULL"
+                    "     AND content_hash != ''))")
+        else:
+            sql += (" WHERE (vectorize_status='completed'"
+                    " OR (vectorize_status='unsupported' AND content_hash IS NOT NULL"
+                    "     AND content_hash != ''))")
         rows = self.db.conn.execute(sql, args).fetchall()
         return {r["file_id"]: dict(r) for r in rows}
 
